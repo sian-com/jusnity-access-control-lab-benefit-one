@@ -8,21 +8,25 @@ PORT="${LAB_PORT:-18720}"
 DIRECT_PORT="${LAB_DIRECT_PORT:-18721}"
 BASE_URL="http://127.0.0.1:${PORT}"
 SERVICE_ID="jusnity-survey-portal-lab"
-TENANT_TABLES=(lab_orgs lab_employees lab_survey_assignments lab_survey_responses)
 
 TMP_DIR="$(mktemp -d)"
 RLS_OFF=0
+# 層1の前に記録した「表ごとの RLS の状態」（表名 ENABLE の有無 FORCE の有無）。層1の後はこの状態にそのまま戻す。
+# （4表すべてに ENABLE＋FORCE をかけ直すと、init.sql の ENABLE・FORCE の書き忘れを層2が見逃すため）
+RLS_SNAPSHOT=""
 
 psql_su() {
   docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d lab_survey -t -A -c "$1"
 }
 
 restore_rls() {
-  local sql=""
-  for t in "${TENANT_TABLES[@]}"; do
-    sql+="ALTER TABLE ${t} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${t} FORCE ROW LEVEL SECURITY; "
-  done
-  psql_su "$sql" >/dev/null
+  local sql="" t rls force
+  while IFS='|' read -r t rls force; do
+    [[ -z "$t" ]] && continue
+    if [[ "$rls" == "t" ]]; then sql+="ALTER TABLE public.\"${t}\" ENABLE ROW LEVEL SECURITY; "; else sql+="ALTER TABLE public.\"${t}\" DISABLE ROW LEVEL SECURITY; "; fi
+    if [[ "$force" == "t" ]]; then sql+="ALTER TABLE public.\"${t}\" FORCE ROW LEVEL SECURITY; "; else sql+="ALTER TABLE public.\"${t}\" NO FORCE ROW LEVEL SECURITY; "; fi
+  done <<< "$RLS_SNAPSHOT"
+  [[ -z "$sql" ]] || psql_su "$sql" >/dev/null
 }
 
 cleanup() {
@@ -111,7 +115,11 @@ if mode == "full":
     expect_denied("/api/surveys/10/export", None, 401, "authentication_required")
     expect_denied("/api/surveys/10/export", "Bearer tok_invalid_probe", 401, "authentication_required")
     expect_denied("/api/surveys/10/export", "Basic dG9rX2FkbWluX29yZzE=", 401, "authentication_required")
-    print("  exports: 4 allowed (own organization only), 1 not-assigned 404, 3 unauthenticated 401")
+    # 数字でない・範囲外の ID も、記録を残さない 422 や 500 ではなく 404／401 で拒否する（層4で記録も確かめる）
+    expect_denied("/api/surveys/abc/export", "Bearer tok_admin_org1", 404, "survey_not_found")
+    expect_denied("/api/surveys/99999999999/export", "Bearer tok_admin_org1", 404, "survey_not_found")
+    expect_denied("/api/surveys/abc/export", None, 401, "authentication_required")
+    print("  exports: 4 allowed (own organization only), 1 not-assigned 404, 3 unauthenticated 401, 2 invalid-id 404, 1 invalid-id 401")
 elif mode == "normal":
     expect_rows(1, 10, ["E1-0001", "E1-0002", "E1-0003"])
     expect_rows(2, 11, ["E2-0001", "E2-0002", "E2-0003"])
@@ -129,14 +137,14 @@ try:
     d = json.load(sys.stdin)
 except Exception:
     sys.exit(1)
-sys.exit(0 if d.get("service") == sys.argv[1] and d.get("variant") == "hardened-solution" and d.get("surveys_seeded") == 2 else 1)' "$SERVICE_ID" 2>/dev/null; then
+sys.exit(0 if d.get("service") == sys.argv[1] and d.get("surveys_seeded") == 2 else 1)' "$SERVICE_ID" 2>/dev/null; then
     ready_ok=1
     break
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: ${SERVICE_ID} (hardened-solution) did not become ready on ${BASE_URL} (another service on this port?)" >&2
+  echo "ERROR: ${SERVICE_ID} did not answer /ready on ${BASE_URL} within 40s (still starting, failed to start, or another service on this port; see 'docker compose logs')" >&2
   exit 1
 fi
 
@@ -147,12 +155,14 @@ if ! [[ "$start_max_id" =~ ^[0-9]+$ ]]; then
 fi
 
 echo "=== [1] Code layer: with DB row-level security temporarily OFF, each admin's export still contains only its own organization ==="
+RLS_SNAPSHOT="$(psql_su "SELECT relname || '|' || CASE WHEN relrowsecurity THEN 't' ELSE 'f' END || '|' || CASE WHEN relforcerowsecurity THEN 't' ELSE 'f' END FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','p') AND (relrowsecurity OR relforcerowsecurity) ORDER BY relname;")"
 off_sql=""
-for t in "${TENANT_TABLES[@]}"; do
-  off_sql+="ALTER TABLE ${t} NO FORCE ROW LEVEL SECURITY; ALTER TABLE ${t} DISABLE ROW LEVEL SECURITY; "
-done
+while IFS='|' read -r t _ _; do
+  [[ -z "$t" ]] && continue
+  off_sql+="ALTER TABLE public.\"${t}\" NO FORCE ROW LEVEL SECURITY; ALTER TABLE public.\"${t}\" DISABLE ROW LEVEL SECURITY; "
+done <<< "$RLS_SNAPSHOT"
 RLS_OFF=1
-psql_su "$off_sql" >/dev/null
+[[ -z "$off_sql" ]] || psql_su "$off_sql" >/dev/null
 still_on="$(psql_su "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relrowsecurity;")"
 if [[ "$still_on" != "0" ]]; then
   echo "FAIL: could not turn row-level security off for the code-layer check (${still_on} tables still on)" >&2
@@ -161,12 +171,12 @@ fi
 python3 "$TMP_DIR/check_exports.py" "$BASE_URL" full
 restore_rls
 RLS_OFF=0
-rls_back="$(psql_su "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relrowsecurity AND relforcerowsecurity AND relname IN ('lab_orgs','lab_employees','lab_survey_assignments','lab_survey_responses');")"
-if [[ "$rls_back" != "4" ]]; then
-  echo "FAIL: row-level security was not restored on all 4 tenant tables (got ${rls_back})" >&2
+rls_back="$(psql_su "SELECT relname || '|' || CASE WHEN relrowsecurity THEN 't' ELSE 'f' END || '|' || CASE WHEN relforcerowsecurity THEN 't' ELSE 'f' END FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','p') AND (relrowsecurity OR relforcerowsecurity) ORDER BY relname;")"
+if [[ "$rls_back" != "$RLS_SNAPSHOT" ]]; then
+  echo "FAIL: row-level security was not restored to its original state (before: ${RLS_SNAPSHOT//$'\n'/, } / after: ${rls_back//$'\n'/, })" >&2
   exit 1
 fi
-echo "PASS [1]: the export query itself filters by the caller's organization (RLS restored on 4 tables)."
+echo "PASS [1]: the export query itself filters by the caller's organization (RLS restored to its original per-table state)."
 
 echo "=== [2] DB layer: least-privilege role and row-level security (independent of the app's query) ==="
 python3 "$TMP_DIR/check_exports.py" "$BASE_URL" normal
@@ -193,6 +203,14 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
     owned = [r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tableowner = current_user")]
     if owned:
         fail(f"app role owns tables {owned}")
+
+    # init.sql の ENABLE・FORCE の書き忘れを直接見る（ポリシーだけ作って有効化を忘れる誤りを見逃さない）
+    flags = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class "
+        "WHERE relnamespace = 'public'::regnamespace AND relname = ANY(%s)", (TENANT,))}
+    bad = {t: flags.get(t) for t in TENANT if flags.get(t) != (True, True)}
+    if bad:
+        fail(f"row-level security must be ENABLE + FORCE on all 4 tenant tables, got (relrowsecurity, relforcerowsecurity)={bad}")
 
     # 組織の文脈が無いときは、アプリの WHERE が無い素の SELECT でも0行
     for t in TENANT:
@@ -250,7 +268,19 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         except psycopg.Error as e:
             if e.sqlstate != "42501":
                 fail(f"{label} failed with unexpected sqlstate={e.sqlstate}")
-print(f"PASS [2]: non-superuser/non-bypassrls/non-owner role, 0 rows without tenant context on 4 tables, own-org rows only with context, append-only audit, {len(denied)} forbidden operations denied with 42501.")
+
+# アプリのロールは lab_survey 以外のデータベース（postgres・template1）に接続できない
+info = psycopg.conninfo.conninfo_to_dict(os.environ["DATABASE_URL"])
+for other_db in ("postgres", "template1"):
+    try:
+        with psycopg.connect(**{**info, "dbname": other_db}, connect_timeout=5):
+            pass
+    except psycopg.OperationalError as e:
+        if "permission denied" not in str(e):
+            fail(f"connecting to database {other_db} as the app role failed for an unexpected reason: {e}")
+    else:
+        fail(f"app role can connect to database {other_db}")
+print(f"PASS [2]: non-superuser/non-bypassrls/non-owner role, ENABLE+FORCE RLS on 4 tables, 0 rows without tenant context, own-org rows only with context, append-only audit, {len(denied)} forbidden operations denied with 42501, no access to other databases.")
 PY
 
 echo "=== [3] Config layer: only the gateway is published (127.0.0.1), api/db are on internal networks only ==="
@@ -301,8 +331,47 @@ if list(published) != ["8080/tcp"] or len(binding) != 1 or binding[0].get("HostI
     fail(f"gateway must publish only 127.0.0.1:{port}->8080, got {gw_ports}")
 gw_nets = list((inspect(gw_cid, "{{json .NetworkSettings.Networks}}") or {}).keys())
 if not any(internal(n) for n in gw_nets):
-    fail(f"gateway is not attached to the internal backend network: {gw_nets}")
-print("  ports and networks: api/db unpublished and internal-only, gateway 127.0.0.1 only")
+    fail(f"gateway is not attached to any internal network shared with api: {gw_nets}")
+db_nets = list((inspect(db_cid, "{{json .NetworkSettings.Networks}}") or {}).keys())
+shared = sorted(set(gw_nets) & set(db_nets))
+if shared:
+    fail(f"gateway and db share networks {shared}; the gateway must not be able to reach db:5432")
+print("  ports and networks: api/db unpublished and internal-only, gateway 127.0.0.1 only, gateway and db on separate networks")
+PY
+
+# ゲートウェイのコンテナからは db の名前も引けず、5432 に届かない
+# （nc が無いと「届かない」と見誤るので、先に nc があることを確かめる。api が引けることも対照として確かめる）
+set +e
+docker compose exec -T gateway sh -c 'command -v nc >/dev/null 2>&1 || exit 99; nc -z -w 3 api 8000' >/dev/null 2>&1
+gw_api_rc=$?
+docker compose exec -T gateway sh -c 'command -v nc >/dev/null 2>&1 || exit 99; nc -z -w 3 db 5432' >/dev/null 2>&1
+gw_db_rc=$?
+set -e
+if [[ "$gw_api_rc" -ne 0 ]]; then
+  echo "FAIL: could not run the reachability probe from the gateway (nc missing or api:8000 unreachable, rc=${gw_api_rc})" >&2
+  exit 1
+fi
+if [[ "$gw_db_rc" -eq 0 ]]; then
+  echo "FAIL: the gateway container can reach db:5432" >&2
+  exit 1
+fi
+
+# スーパーユーザー postgres はネットワーク越しにログインできない（api のコンテナから公開済みのデモ用パスワードで試す）
+docker compose exec -T api python3 - <<'PY'
+import sys
+import psycopg
+
+try:
+    with psycopg.connect("postgresql://postgres:demo_pg_root_pass_change_me@db:5432/lab_survey", connect_timeout=5):
+        pass
+except psycopg.OperationalError as e:
+    if "pg_hba.conf rejects" not in str(e):
+        print(f"FAIL: superuser network login failed for an unexpected reason: {e}", file=sys.stderr)
+        sys.exit(1)
+else:
+    print("FAIL: superuser 'postgres' can log in over the network", file=sys.stderr)
+    sys.exit(1)
+print("  superuser network login: rejected by pg_hba.conf")
 PY
 
 set +e
@@ -325,7 +394,7 @@ if ! printf '%s\n' "$gw_hdr" | grep -q '^cache-control: no-store$'; then
   echo "FAIL: gateway response is missing Cache-Control: no-store" >&2
   exit 1
 fi
-echo "PASS [3]: direct port ${DIRECT_PORT} refused, api/db internal-only, gateway 127.0.0.1:${PORT} only, api PID 1 uid=${pid1_uid}, no-store via gateway."
+echo "PASS [3]: direct port ${DIRECT_PORT} refused, api/db internal-only, gateway 127.0.0.1:${PORT} only and cannot reach db, superuser network login rejected, api PID 1 uid=${pid1_uid}, no-store via gateway."
 
 echo "=== [4] Audit layer: every export request in this run is recorded 1-to-1 without personal data or tokens ==="
 psql_su "SELECT coalesce(json_agg(t ORDER BY t.audit_id)::text, '[]') FROM (SELECT audit_id, actor_admin_id, actor_org_id, survey_id, decision, row_count, distinct_org_count FROM lab_export_audit WHERE audit_id > ${start_max_id}) t;" > "$TMP_DIR/audit.json"
@@ -348,6 +417,9 @@ expected = [
     (None, None, 10, "denied_unauthenticated", 0, 0),
     (None, None, 10, "denied_unauthenticated", 0, 0),
     (None, None, 10, "denied_unauthenticated", 0, 0),
+    (1, 1, None, "denied_invalid_survey_id", 0, 0),
+    (1, 1, None, "denied_invalid_survey_id", 0, 0),
+    (None, None, None, "denied_unauthenticated", 0, 0),
     (1, 1, 10, "allowed", 3, 1),
     (2, 2, 11, "allowed", 3, 1),
 ]

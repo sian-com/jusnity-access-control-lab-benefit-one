@@ -1,14 +1,19 @@
 name: jusnity-lab-d02-solution
 
+# ネットワークは3本に分ける。
+#   frontend：ゲートウェイがホストの 127.0.0.1 にポートを出すためだけのネットワーク
+#   edge    ：ゲートウェイ → api（internal: true。外に出られない）
+#   backend ：api → db（internal: true。ゲートウェイはつながらないので db:5432 に届かない）
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     environment:
       POSTGRES_DB: lab_survey
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./db/02_hba.sh:/docker-entrypoint-initdb.d/02_hba.sh:ro
     networks:
       - backend
     healthcheck:
@@ -28,10 +33,11 @@ services:
     expose:
       - "8000"
     networks:
+      - edge
       - backend
 
   gateway:
-    image: nginx:1.27-alpine
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     volumes:
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
@@ -40,9 +46,11 @@ services:
       - "127.0.0.1:${LAB_PORT:-18720}:8080"
     networks:
       - frontend
-      - backend
+      - edge
 
 networks:
   frontend:
+  edge:
+    internal: true
   backend:
     internal: true
