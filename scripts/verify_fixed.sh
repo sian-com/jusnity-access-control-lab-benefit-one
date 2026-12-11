@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # solution（多層修正済み）で、4つの層の修正を1層ずつ独立に確かめる。
-# どれか1層の修正を戻すとその層の検査で終了コード 1 になる。正常な出力が壊れていないことも確かめる。
+# どれか1層の修正を戻すと、いずれかの層の検査で終了コード 1 になる（監査の追記の許可を戻すと出力が 500 になり、層1で止まるなど、
+# 止まる層は戻した層と同じとは限らない）。正常な出力が壊れていないことも確かめる。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -200,9 +201,18 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
     flags = conn.execute("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user").fetchone()
     if flags != (False, False):
         fail(f"app role must be NOSUPERUSER NOBYPASSRLS, got rolsuper/rolbypassrls={flags}")
-    owned = [r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tableowner = current_user")]
+    # 表だけでなく、ビュー・シーケンスなども含めて public のオブジェクトを1つも所有しない
+    owned = [r[0] for r in conn.execute(
+        "SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace "
+        "AND relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)")]
     if owned:
-        fail(f"app role owns tables {owned}")
+        fail(f"app role owns objects {owned}")
+    # 他のロールに属していない（SET ROLE や権限の継承で、別のロールの権限を使えない）
+    member_of = [r[0] for r in conn.execute(
+        "SELECT r.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid "
+        "WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user)")]
+    if member_of:
+        fail(f"app role is a member of other roles {member_of}")
 
     # init.sql の ENABLE・FORCE の書き忘れを直接見る（ポリシーだけ作って有効化を忘れる誤りを見逃さない）
     flags = {r[0]: (r[1], r[2]) for r in conn.execute(
@@ -252,6 +262,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         ("select_audit", None, "SELECT * FROM lab_export_audit"),
         ("update_audit", None, "UPDATE lab_export_audit SET decision = 'allowed'"),
         ("delete_audit", None, "DELETE FROM lab_export_audit"),
+        ("truncate_audit", None, "TRUNCATE lab_export_audit"),
         ("disable_rls", None, "ALTER TABLE lab_employees DISABLE ROW LEVEL SECURITY"),
         ("create_table", None, "CREATE TABLE lab_probe_tmp (x integer)"),
         ("row_security_off", "SET LOCAL row_security = off", "SELECT count(*) FROM lab_employees"),
@@ -280,7 +291,7 @@ for other_db in ("postgres", "template1"):
             fail(f"connecting to database {other_db} as the app role failed for an unexpected reason: {e}")
     else:
         fail(f"app role can connect to database {other_db}")
-print(f"PASS [2]: non-superuser/non-bypassrls/non-owner role, ENABLE+FORCE RLS on 4 tables, 0 rows without tenant context, own-org rows only with context, append-only audit, {len(denied)} forbidden operations denied with 42501, no access to other databases.")
+print(f"PASS [2]: non-superuser/non-bypassrls/non-owner role with no role memberships, ENABLE+FORCE RLS on 4 tables, 0 rows without tenant context, own-org rows only with context, append-only audit, {len(denied)} forbidden operations denied with 42501, no access to other databases.")
 PY
 
 echo "=== [3] Config layer: only the gateway is published (127.0.0.1), api/db are on internal networks only ==="
