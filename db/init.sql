@@ -1,8 +1,21 @@
--- 教材用の架空データベース初期化スクリプト（main：脆弱性のある構成）
+-- 教材用の架空データベース初期化スクリプト（solution：最小権限ロール・行レベルのセキュリティ・追記専用の出力記録）
 -- 複数の組織（企業・団体）が同じ仕組みを使うアンケート集計ポータル。データはすべて架空。
+-- 表はすべて postgres（初期化の実行者）が所有する。アプリ接続ロール lab_app は所有者にしない。
 
--- [構成・権限の穴] アプリ接続ロールが SUPERUSER（行レベルのセキュリティも素通りする）
-CREATE ROLE lab_app WITH LOGIN PASSWORD 'lab_app_demo_pass' SUPERUSER;
+CREATE ROLE lab_app WITH
+    LOGIN
+    PASSWORD 'lab_app_demo_pass'
+    NOSUPERUSER
+    NOCREATEDB
+    NOCREATEROLE
+    NOINHERIT
+    NOREPLICATION
+    NOBYPASSRLS;
+
+REVOKE ALL ON DATABASE lab_survey FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_survey TO lab_app;
+GRANT USAGE ON SCHEMA public TO lab_app;
 
 CREATE TABLE lab_orgs (
     org_id INTEGER PRIMARY KEY,
@@ -94,7 +107,7 @@ INSERT INTO lab_survey_responses (response_id, survey_id, org_id, employee_id, q
     (1102, 11, 2, 202, 4, '資料を事前に配ってほしい（架空の回答）',         '2026-07-01 10:30:00+09'),
     (1103, 11, 2, 203, 3, '開催の時間帯を選びたい（架空の回答）',           '2026-07-01 11:00:00+09');
 
--- [運用・監査の穴] 出力の記録用テーブルはあるが、main のアプリは何も書き込まない
+-- 出力の記録（担当者・組織・アンケート・判定・行数・出力に含まれた組織の数。個人情報とトークンは入れない）
 CREATE TABLE lab_export_audit (
     audit_id BIGSERIAL PRIMARY KEY,
     logged_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -105,3 +118,36 @@ CREATE TABLE lab_export_audit (
     row_count INTEGER NOT NULL DEFAULT 0,
     distinct_org_count INTEGER NOT NULL DEFAULT 0
 );
+
+-- ============================================================
+-- 行レベルのセキュリティ（組織の境界を DB でも守る）
+-- アプリはトランザクションごとに set_config('app.current_org', <担当者の組織>, true) を設定する。
+-- 文脈が無い（未設定・空）ときは NULL との比較になり、0行になる。
+-- ============================================================
+ALTER TABLE lab_orgs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lab_orgs FORCE ROW LEVEL SECURITY;
+ALTER TABLE lab_employees ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lab_employees FORCE ROW LEVEL SECURITY;
+ALTER TABLE lab_survey_assignments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lab_survey_assignments FORCE ROW LEVEL SECURITY;
+ALTER TABLE lab_survey_responses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lab_survey_responses FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY org_isolation ON lab_orgs FOR SELECT TO lab_app
+    USING (org_id = NULLIF(current_setting('app.current_org', true), '')::integer);
+CREATE POLICY org_isolation ON lab_employees FOR SELECT TO lab_app
+    USING (org_id = NULLIF(current_setting('app.current_org', true), '')::integer);
+CREATE POLICY org_isolation ON lab_survey_assignments FOR SELECT TO lab_app
+    USING (org_id = NULLIF(current_setting('app.current_org', true), '')::integer);
+CREATE POLICY org_isolation ON lab_survey_responses FOR SELECT TO lab_app
+    USING (org_id = NULLIF(current_setting('app.current_org', true), '')::integer);
+
+-- ============================================================
+-- 最小権限（表と列と操作の単位）
+-- ============================================================
+GRANT SELECT ON lab_orgs, lab_employees, lab_survey_assignments, lab_survey_responses, lab_surveys TO lab_app;
+-- ログインの照合に要る列だけ（contact_email は読めない）
+GRANT SELECT (admin_id, org_id, token_sha256, display_name) ON lab_admins TO lab_app;
+-- 出力の記録は追記だけ（読み取り・更新・削除はできない）
+GRANT INSERT (actor_admin_id, actor_org_id, survey_id, decision, row_count, distinct_org_count) ON lab_export_audit TO lab_app;
+GRANT USAGE ON SEQUENCE lab_export_audit_audit_id_seq TO lab_app;

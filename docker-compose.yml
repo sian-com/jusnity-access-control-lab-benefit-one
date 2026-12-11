@@ -1,4 +1,4 @@
-name: jusnity-lab-d02-main
+name: jusnity-lab-d02-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_survey"]
       interval: 2s
@@ -22,9 +24,11 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 設定漏れ：ゲートウェイを経由しないバックエンド直通ポートがホスト側に開いたままになっている
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-18721}:8000"
+    # ホストへの公開ポートは持たない。内部ネットワークだけにつなぐ
+    expose:
+      - "8000"
+    networks:
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -34,3 +38,11 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-18720}:8080"
+    networks:
+      - frontend
+      - backend
+
+networks:
+  frontend:
+  backend:
+    internal: true

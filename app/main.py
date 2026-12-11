@@ -1,7 +1,13 @@
-"""教材用の架空アンケート集計ポータル（main：脆弱性のある構成）。
+"""教材用の架空アンケート集計ポータル（solution：多層修正済みの構成）。
 
 複数の組織（企業・団体）の担当者が、自分の組織に配信したアンケートの結果を CSV で出力する。
 このファイルの実装は教材用の創作で、実在のシステムの再現・推定ではない。
+
+修正の層:
+  1. コード層：出力の SQL が、呼び出した担当者の組織で回答と従業員を絞り込む。
+  2. DB層：トランザクションごとに担当者の組織を app.current_org に設定し、行レベルのセキュリティでも絞る。
+  4. 監査層：出力の要求（許可・拒否）を lab_export_audit に記録する（個人情報とトークンは記録しない）。
+  （3. 構成層は docker-compose.yml）
 """
 import csv
 import hashlib
@@ -14,7 +20,7 @@ from fastapi import FastAPI, Header
 from fastapi.responses import JSONResponse, Response
 
 SERVICE_ID = "jusnity-survey-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 
 app = FastAPI(title="Lab Survey Portal (fictional)", docs_url=None, redoc_url=None, openapi_url=None)
@@ -24,17 +30,16 @@ CSV_HEADER = [
     "所属/役職", "入退社情報", "設問1（満足度）", "設問2（自由記述）", "回答日時",
 ]
 
-# 共通設問（複数の組織に同じ survey_id で配信する設問）に対応した改修で、
-# 抽出の条件を survey_id だけにした、という想定の教材用コード。
-# [コード層の穴] 呼び出した担当者の組織で回答を絞り込む条件が抜けている。
+# [コード層の修正] 回答・従業員・組織のすべてを、呼び出した担当者の組織で絞り込む。
 EXPORT_SQL = """
 SELECT r.response_id, e.employee_no, e.full_name, e.gender, e.birth_date,
        o.org_name, e.dept_title, e.employment_info, r.q1_score, r.q2_comment,
        r.submitted_at, r.org_id
 FROM lab_survey_responses r
-JOIN lab_employees e ON e.employee_id = r.employee_id
+JOIN lab_employees e ON e.employee_id = r.employee_id AND e.org_id = r.org_id
 JOIN lab_orgs o ON o.org_id = e.org_id
 WHERE r.survey_id = %(survey_id)s
+  AND r.org_id = %(org_id)s
 ORDER BY r.response_id
 """
 
@@ -63,6 +68,27 @@ def _lookup_admin(cur, authorization: str | None):
     return cur.fetchone()
 
 
+def _set_tenant(cur, org_id: int) -> None:
+    # [DB層の修正] トランザクションの中だけ有効な組織の文脈（RLS のポリシーが参照する）
+    cur.execute("SELECT set_config('app.current_org', %s, true)", (str(int(org_id)),))
+
+
+def _audit(cur, admin, survey_id: int, decision: str, row_count: int, distinct_org_count: int) -> None:
+    # [監査層の修正] 誰が・どの組織として・どのアンケートを・どう判定され・何行（何組織分）出したか
+    cur.execute(
+        "INSERT INTO lab_export_audit (actor_admin_id, actor_org_id, survey_id, decision, row_count, distinct_org_count) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (
+            admin["admin_id"] if admin else None,
+            admin["org_id"] if admin else None,
+            survey_id,
+            decision,
+            row_count,
+            distinct_org_count,
+        ),
+    )
+
+
 @app.get("/ready")
 def ready():
     with psycopg.connect(DATABASE_URL) as conn:
@@ -85,6 +111,7 @@ def list_surveys(authorization: str | None = Header(default=None)):
         admin = _lookup_admin(cur, authorization)
         if admin is None:
             return _error(401, "authentication_required")
+        _set_tenant(cur, admin["org_id"])
         cur.execute(
             "SELECT s.survey_id, s.title FROM lab_survey_assignments a "
             "JOIN lab_surveys s ON s.survey_id = a.survey_id WHERE a.org_id = %s ORDER BY s.survey_id",
@@ -98,18 +125,24 @@ def export_results(survey_id: int, authorization: str | None = Header(default=No
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor(row_factory=dict_row) as cur:
         admin = _lookup_admin(cur, authorization)
         if admin is None:
+            _audit(cur, None, survey_id, "denied_unauthenticated", 0, 0)
+            conn.commit()
             return _error(401, "authentication_required")
 
-        # 自分の組織に配信されたアンケートかどうかは確かめている（識別子の書き換えでは他組織のアンケートに届かない）
+        _set_tenant(cur, admin["org_id"])
         cur.execute(
             "SELECT 1 FROM lab_survey_assignments WHERE survey_id = %s AND org_id = %s",
             (survey_id, admin["org_id"]),
         )
         if cur.fetchone() is None:
+            _audit(cur, admin, survey_id, "denied_not_assigned", 0, 0)
+            conn.commit()
             return _error(404, "survey_not_found")
 
-        cur.execute(EXPORT_SQL, {"survey_id": survey_id})
+        cur.execute(EXPORT_SQL, {"survey_id": survey_id, "org_id": admin["org_id"]})
         rows = cur.fetchall()
+        _audit(cur, admin, survey_id, "allowed", len(rows), len({r["org_id"] for r in rows}))
+        conn.commit()
 
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\r\n")
